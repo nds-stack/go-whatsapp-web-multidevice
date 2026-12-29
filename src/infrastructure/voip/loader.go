@@ -22,10 +22,15 @@ import (
 )
 
 const (
+	releases  = "https://github.com/aldinokemal/gowa-voip-releases/releases/download"
+	maxBinary = 32 << 20
+)
+
+// Overridable at build time via -ldflags "-X .../infrastructure/voip.publicKey=<b64>"
+// so forks can load self-signed protocol 1 workers without disabling Ed25519 verification.
+var (
 	pinnedVersion = "0.2.1"
 	publicKey     = "pcrIRyeMbj3z7k/MTXwP354zVhZjBTBLBJjkJB+H94I="
-	releases      = "https://github.com/aldinokemal/gowa-voip-releases/releases/download"
-	maxBinary     = 32 << 20
 )
 
 var versionRE = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
