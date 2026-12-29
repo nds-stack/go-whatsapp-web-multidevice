@@ -1,0 +1,103 @@
+name: Release (custom voip key)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing tag to create/update a GitHub Release for (leave empty for build-only check)
+        required: false
+        type: string
+  push:
+    tags:
+      - "gowa-v*-bg.*"
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/go-checks.yml
+
+  build-and-release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VOIP_PUBLIC_KEY: ${{ vars.VOIP_PUBLIC_KEY }}
+      VOIP_PINNED_VERSION: ${{ vars.VOIP_PINNED_VERSION }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+      IS_TAG_PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Validate VOIP_PUBLIC_KEY variable
+        run: |
+          if [ -z "$VOIP_PUBLIC_KEY" ]; then
+            echo "::error::Repository variable VOIP_PUBLIC_KEY is required (base64 Ed25519 public key)." >&2
+            exit 1
+          fi
+
+      - name: Install cross-compilation toolchains (CGO)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            gcc-mingw-w64-x86-64 \
+            zip
+
+      - name: Build CGO binaries and checksums
+        working-directory: src
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/release-assets"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+
+          ld="-s -w -X github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/voip.publicKey=${VOIP_PUBLIC_KEY}"
+          if [ -n "$VOIP_PINNED_VERSION" ]; then
+            ld="${ld} -X github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/voip.pinnedVersion=${VOIP_PINNED_VERSION}"
+          fi
+
+          build_target() {
+            local os="$1" arch="$2" cc="$3" ext="$4"
+            local bin="whatsapp-${os}-${arch}${ext}"
+            local stage="$RUNNER_TEMP/stage-${os}-${arch}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            echo "==> Building ${bin} (CGO_ENABLED=1 CC=${cc})"
+            GOOS="$os" GOARCH="$arch" CGO_ENABLED=1 CC="$cc" \
+              go build -trimpath -ldflags "$ld" -o "$stage/$bin" .
+            (cd "$stage" && zip -q "$out_dir/whatsapp_${RELEASE_TAG}_${os}_${arch}.zip" "$bin")
+          }
+
+          build_target linux amd64 gcc ""
+          build_target linux arm64 aarch64-linux-gnu-gcc ""
+          build_target windows amd64 x86_64-w64-mingw32-gcc ".exe"
+
+          (cd "$out_dir" && sha256sum *.zip > checksums.txt)
+          ls -lh "$out_dir"
+          cat "$out_dir/checksums.txt"
+
+      - name: Publish GitHub Release
+        if: env.IS_TAG_PUSH == 'true' || inputs.release_tag != ''
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/release-assets"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$out_dir"/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$out_dir"/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi
